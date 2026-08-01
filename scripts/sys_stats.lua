@@ -366,28 +366,42 @@ function conky_gcp_stat(key)
         return v or "N/A"
     elseif key == "db_info" then
         local ver = content:match('"db"%s*:%s*{[^}]*"version"%s*:%s*"([^"]+)"')
-        local tier = content:match('"db"%s*:%s*{[^}]*"tier"%s*:%s*"([^"]+)"')
-        if ver and tier then
-            return string.format("%s | %s", ver, tier)
-        end
-        return "N/A"
+        return ver or "N/A"
     elseif key:find("^cr_") then
-        local idx = tonumber(key:sub(4))
+        local field, idx_str = key:match("^cr_([a-z_]+)_(%d+)$")
+        if not field then
+            local idx = tonumber(key:sub(4))
+            if idx then field = "inst"; idx_str = tostring(idx) end
+        end
+
+        local idx = tonumber(idx_str)
         if idx then
             local count = 0
             for block in content:gmatch('{([^}]+)}') do
-                if block:find('"name"') and block:find('"scale"') then
+                if block:find('"name"') and (block:find('"scale"') or block:find('"status"')) then
                     if count == idx then
-                        local act = block:match('"active_instances"%s*:%s*(%d+)') or "0"
-                        local scale = block:match('"scale"%s*:%s*"([^"]+)"') or "0-5"
-                        local max_s = scale:match("%-(%w+)$") or "5"
-                        return string.format("%s active (max %s)", act, max_s)
+                        if field == "st" or field == "status" then
+                            local st = block:match('"status"%s*:%s*"([^"]+)"') or "UNKNOWN"
+                            return (st == "READY") and "" or ""
+                        elseif field == "inst" or field == "scale" then
+                            local scale = block:match('"scale"%s*:%s*"([^"]+)"')
+                            if scale and scale:find("/") then return scale end
+                            local act = block:match('"active_instances"%s*:%s*(%d+)') or "0"
+                            local max_s = (scale and scale:match("%-(%w+)$")) or "5"
+                            return string.format("%s/%s", act, max_s)
+                        elseif field == "lat" or field == "latency" then
+                            return block:match('"latency"%s*:%s*"([^"]+)"') or "N/A"
+                        elseif field == "avail" or field == "availability" then
+                            return block:match('"availability"%s*:%s*"([^"]+)"') or "100.0%"
+                        elseif field == "req" or field == "req_min" then
+                            return block:match('"req_min"%s*:%s*"([^"]+)"') or "0/m"
+                        end
                     end
                     count = count + 1
                 end
             end
         end
-        return ""
+        return "N/A"
     elseif key:find("^[vmsql]+_") then -- vm_cpu, vm_mem, vm_disk, sql_cpu, sql_mem, sql_disk
         local v = content:match('"' .. key .. '"%s*:%s*"([^"]+)"')
         return v or "N/A"

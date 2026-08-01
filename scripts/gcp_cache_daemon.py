@@ -28,12 +28,9 @@ os.environ["CLOUDSDK_CORE_PROJECT"]       = GCP_PROJECT_ID
 
 CACHE_FILE = "/tmp/gcp_conky_cache.json"
 
-# ── Tiered refresh intervals (seconds) ──────────────────────────
-BILLING_INTERVAL   = 6 * 3600   # 6 hours — costs are static estimates
-INFRA_INTERVAL     = 300        # 5 min  — Cloud Run / VM / SQL status
-INSTANCE_INTERVAL  = 120        # 2 min  — live instance counts via Monitoring API
-ERROR_LOG_INTERVAL = 600        # 10 min — error log count
-RESOURCE_INTERVAL  = 300        # 5 min  — VM/SQL CPU, memory, disk (free API reads)
+# ── Refresh Intervals (seconds) ──────────────────────────
+STATUS_INST_INTERVAL    = 60      # 1 min  — Service READY/DOWN status & active instances
+HOURLY_METRICS_INTERVAL = 3600    # 1 hour — Latency (1h), Req/min (1h avg), Avail (MTD), VM/SQL metrics, Billing
 
 
 def run_gcloud(cmd):
@@ -98,9 +95,15 @@ def compute_overall_cost_estimates_inr():
 # ── Auth token helper (shared across Monitoring API calls) ──────
 def get_auth_token():
     """Get a valid GCP auth token. Try flatpak-spawn first, then direct."""
-    token = run_gcloud("flatpak-spawn --host env CLOUDSDK_ACTIVE_CONFIG_NAME=ajit-prod gcloud auth print-access-token --configuration=ajit-prod 2>/dev/null")
+    token = run_gcloud(
+        f"flatpak-spawn --host env CLOUDSDK_ACTIVE_CONFIG_NAME={GCP_ACCOUNT_NAME} "
+        f"CLOUDSDK_CORE_PROJECT={GCP_PROJECT_ID} "
+        f"gcloud auth print-access-token --configuration={GCP_ACCOUNT_NAME} --project={GCP_PROJECT_ID} 2>/dev/null"
+    )
     if not token:
-        token = run_gcloud("gcloud auth print-access-token --configuration=ajit-prod 2>/dev/null")
+        token = run_gcloud(
+            f"gcloud auth print-access-token --configuration={GCP_ACCOUNT_NAME} --project={GCP_PROJECT_ID} 2>/dev/null"
+        )
     return token
 
 
@@ -238,13 +241,16 @@ def fetch_infra(data, live_instances):
                 s_name = parts[0]
                 s_status = "READY" if parts[1] == "True" else "DOWN"
                 min_s = parts[2] if len(parts) > 2 and parts[2] else "0"
-                max_s = parts[3] if len(parts) > 3 and parts[3] else "auto"
+                max_s = parts[3] if len(parts) > 3 and parts[3] else "5"
                 actual_inst = live_instances.get(s_name, 0)
                 services.append({
                     "name": s_name,
                     "status": s_status,
                     "active_instances": actual_inst,
-                    "scale": f"{min_s}-{max_s}"
+                    "scale": f"{actual_inst}/{max_s}",
+                    "latency": "N/A",
+                    "availability": "100.0%",
+                    "req_min": "0/m"
                 })
         data["cloud_run"] = services
         success = True
@@ -304,7 +310,7 @@ def fetch_infra(data, live_instances):
 
 
 # ── Error logs (every 10 min) ───────────────────────────────────
-def fetch_errors(data):
+def fetch_errors(data, token=None):
     """Fetch today's error count. On failure, preserves last-good value."""
     today_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
     log_out = run_gcloud(
@@ -346,38 +352,126 @@ def fetch_gcp_infra():
         "sql_cpu": "N/A", "sql_mem": "N/A", "sql_disk": "N/A"
     })
 
-    # ── Tier 1: Billing (every 6 hours) ──
-    if is_stale(cache, "billing", BILLING_INTERVAL):
-        cache["costs"] = compute_overall_cost_estimates_inr()
-        cache["_ts_billing"] = time.time()
-
-    # ── Tier 2: Live instances via Monitoring API (every 2 min) ──
-    live_instances = {}
-    if is_stale(cache, "instances", INSTANCE_INTERVAL):
+    # ── Tier 1: High Frequency (Every 60 Seconds / 1 Minute) ──
+    # Service Status (READY/DOWN) & Live Instance Counts
+    if is_stale(cache, "instances", STATUS_INST_INTERVAL):
         live_instances = fetch_cloud_run_instances()
-        if live_instances:  # Only update counts + timer if API returned data
-            cache["_ts_instances"] = time.time()
-            for svc in cache.get("cloud_run", []):
-                svc["active_instances"] = live_instances.get(svc["name"], 0)
-        # else: API failed — keep existing instance counts from cache
+        fetch_infra(cache, live_instances or {})
+        cache["_ts_instances"] = time.time()
+        cache["_ts_infra"] = time.time()
 
-    # ── Tier 3: Infrastructure — Cloud Run / VM / SQL (every 5 min) ──
-    if is_stale(cache, "infra", INFRA_INTERVAL):
-        if not live_instances:
-            live_instances = fetch_cloud_run_instances()
-            cache["_ts_instances"] = time.time()
-        fetch_infra(cache, live_instances)
-
-    # ── Tier 4: Error logs (every 10 min) ──
-    if is_stale(cache, "errors", ERROR_LOG_INTERVAL):
-        fetch_errors(cache)
-
-    # ── Tier 5: Resource metrics — VM/SQL CPU, Memory, Disk (every 5 min) ──
-    if is_stale(cache, "resources", RESOURCE_INTERVAL):
-        fetch_resource_metrics(cache)
+    # ── Tier 2: Low Frequency (Every 3600 Seconds / 1 Hour) ──
+    # Latency (1h), Req/min (1h avg), Availability (MTD), VM/SQL metrics, Billing
+    if is_stale(cache, "hourly_metrics", HOURLY_METRICS_INTERVAL):
+        token = get_auth_token()
+        fetch_cloud_run_slo_and_metrics(cache, token)
+        fetch_resource_metrics(cache, token)
+        fetch_errors(cache, token)
+        cache["costs"] = compute_overall_cost_estimates_inr()
+        cache["_ts_hourly_metrics"] = time.time()
 
     save_cache(cache)
     return cache
+
+
+# ── Cloud Run Hourly SLO Latency (p99), Availability (MTD) & Req/min ──
+def fetch_cloud_run_slo_and_metrics(data, token=None):
+    if not token:
+        token = get_auth_token()
+    if not token:
+        return
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).strftime('%Y-%m-%dT%H:%M:%SZ')
+    now_str = now.strftime('%Y-%m-%dT%H:%M:%SZ')
+    one_day_ago = (now - datetime.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    # 1. Req/min over 24h window (Total requests in 24h / 1440.0)
+    encoded_filter_req = urllib.parse.quote('metric.type="run.googleapis.com/request_count"', safe='')
+    url_req = f"https://monitoring.googleapis.com/v3/projects/{GCP_PROJECT_ID}/timeSeries?filter={encoded_filter_req}&interval.startTime={one_day_ago}&interval.endTime={now_str}&aggregation.alignmentPeriod=86400s&aggregation.perSeriesAligner=ALIGN_SUM"
+    req_http = urllib.request.Request(url_req, headers={'Authorization': f'Bearer {token}'})
+    svc_req = {}
+    try:
+        with urllib.request.urlopen(req_http, timeout=10) as resp:
+            req_data = json.loads(resp.read().decode())
+            if req_data:
+                for ts in req_data.get('timeSeries', []):
+                    svc = ts.get('resource', {}).get('labels', {}).get('service_name')
+                    pts = ts.get('points', [])
+                    if svc and pts:
+                        v = int(pts[0].get('value', {}).get('int64Value', 0))
+                        svc_req[svc] = svc_req.get(svc, 0) + v
+                for k in svc_req:
+                    svc_req[k] = round(svc_req[k] / 1440.0, 1)
+    except Exception:
+        pass
+
+    # 2. Latency (p99 ALIGN_PERCENTILE_99 over 24h window for ALL services)
+    encoded_filter_lat = urllib.parse.quote('metric.type="run.googleapis.com/request_latencies"', safe='')
+    url_lat = f"https://monitoring.googleapis.com/v3/projects/{GCP_PROJECT_ID}/timeSeries?filter={encoded_filter_lat}&interval.startTime={one_day_ago}&interval.endTime={now_str}&aggregation.alignmentPeriod=86400s&aggregation.perSeriesAligner=ALIGN_PERCENTILE_99"
+    req_lat_http = urllib.request.Request(url_lat, headers={'Authorization': f'Bearer {token}'})
+    svc_lat = {}
+    try:
+        with urllib.request.urlopen(req_lat_http, timeout=10) as resp:
+            lat_data = json.loads(resp.read().decode())
+            if lat_data:
+                for ts in lat_data.get('timeSeries', []):
+                    svc = ts.get('resource', {}).get('labels', {}).get('service_name')
+                    pts = ts.get('points', [])
+                    if svc and pts:
+                        val = pts[0].get('value', {}).get('doubleValue', 0)
+                        if val > 0:
+                            svc_lat[svc] = f"{int(val)}ms"
+    except Exception:
+        pass
+
+    # 3. Availability MTD (Month-To-Date)
+    encoded_filter_mtd = urllib.parse.quote('metric.type="run.googleapis.com/request_count"', safe='')
+    url_mtd = f"https://monitoring.googleapis.com/v3/projects/{GCP_PROJECT_ID}/timeSeries?filter={encoded_filter_mtd}&interval.startTime={month_start}&interval.endTime={now_str}"
+    req_mtd_http = urllib.request.Request(url_mtd, headers={'Authorization': f'Bearer {token}'})
+    svc_total, svc_err = {}, {}
+    try:
+        with urllib.request.urlopen(req_mtd_http, timeout=10) as resp:
+            mtd_data = json.loads(resp.read().decode())
+            if mtd_data:
+                for ts in mtd_data.get('timeSeries', []):
+                    svc = ts.get('resource', {}).get('labels', {}).get('service_name')
+                    code = ts.get('metric', {}).get('labels', {}).get('response_code_class')
+                    pts = ts.get('points', [])
+                    if svc and pts:
+                        v = sum(int(p.get('value', {}).get('int64Value', 0)) for p in pts)
+                        svc_total[svc] = svc_total.get(svc, 0) + v
+                        if code == '5xx':
+                            svc_err[svc] = svc_err.get(svc, 0) + v
+    except Exception:
+        pass
+
+    svc_avail = {}
+    for svc, total in svc_total.items():
+        errs = svc_err.get(svc, 0)
+        if total > 0:
+            svc_avail[svc] = f"{(((total - errs) / total) * 100.0):.1f}%"
+        else:
+            svc_avail[svc] = "100.0%"
+
+    for svc_dict in data.get("cloud_run", []):
+        name = svc_dict.get("name")
+        if name:
+            if name in svc_req:
+                req_val = svc_req[name]
+                svc_dict["req_min"] = f"{req_val}/m" if req_val >= 1.0 else f"{req_val:.1f}/m"
+            else:
+                svc_dict.setdefault("req_min", "0/m")
+
+            if name in svc_lat:
+                svc_dict["latency"] = svc_lat[name]
+            else:
+                svc_dict.setdefault("latency", "N/A")
+
+            if name in svc_avail:
+                svc_dict["availability"] = svc_avail[name]
+            else:
+                svc_dict.setdefault("availability", "100.0%")
 
 
 if __name__ == "__main__":
