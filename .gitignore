@@ -1,0 +1,8 @@
+# Local sensitive configuration (GCP project IDs, domain names, account aliases)
+config.json
+
+# Temporary cache files and logs
+/tmp/
+*.cache
+*.log
+__pycache__/

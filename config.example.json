@@ -1,0 +1,13 @@
+{
+  "gcp_project_id": "your-gcp-project-id",
+  "gcp_account_name": "your-gcp-account-alias",
+  "cloud_run_services": [
+    "web-service-1",
+    "api-service-2"
+  ],
+  "worker_vm_name": "my-worker-vm",
+  "cloud_sql_name": "my-database",
+  "domains": [
+    {"key": "example", "label": "example.com", "url": "https://example.com"}
+  ]
+}
