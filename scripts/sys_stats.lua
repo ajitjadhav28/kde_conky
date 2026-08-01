@@ -200,40 +200,22 @@ function conky_thermal(zone_num)
     return "N/A"
 end
 
--- 4c. Cooling Fan Speed Sensor (Stable Platform Path Resolution)
-local cached_fan_path = nil
+-- 4c. Cooling Fan Speed Sensor (Anchored on stable ACPI PNP0C0B:00 sensor)
+local last_valid_fan_rpm = 0
 
 function conky_fan()
-    if not cached_fan_path then
-        local candidate_bases = {
-            "/sys/devices/platform/asus-nb-wmi/hwmon",
-            "/sys/devices/platform/PNP0C0B:00/hwmon"
-        }
-        for _, base in ipairs(candidate_bases) do
-            local p = io.popen("ls " .. base .. "/hwmon*/fan1_input 2>/dev/null")
-            if p then
-                local file_path = p:read("*line")
-                p:close()
-                if file_path and file_path ~= "" then
-                    cached_fan_path = file_path
-                    break
-                end
+    local p = io.popen("cat /sys/devices/platform/PNP0C0B:00/hwmon/hwmon*/fan1_input 2>/dev/null || cat /sys/class/hwmon/hwmon1/fan1_input 2>/dev/null")
+    if p then
+        local line = p:read("*line")
+        p:close()
+        if line and line ~= "" then
+            local val = tonumber(line)
+            if val and val >= 0 and val <= 7000 then
+                last_valid_fan_rpm = val
             end
         end
-        if not cached_fan_path then
-            cached_fan_path = "/sys/class/hwmon/hwmon1/fan1_input"
-        end
     end
-
-    local f = io.open(cached_fan_path, "r")
-    if f then
-        local val = tonumber(f:read("*all") or 0)
-        f:close()
-        if val then
-            return string.format("%d RPM", val)
-        end
-    end
-    return "0 RPM"
+    return string.format("%d RPM", last_valid_fan_rpm)
 end
 
 -- 5. CPU Core Tier Stats (P:0-3, E:4-11, LP:12-13)
@@ -490,37 +472,81 @@ local function fetch_container_stats_lua()
         return container_cache
     end
 
-    -- 1. Try reading cache file if present
-    local content = read_json_file("/tmp/conky_container_cache.json")
-    if content then
-        local p_sz = content:match('"podman"%s*:%s*"([^"]+)"')
-        local d_sz = content:match('"docker"%s*:%s*"([^"]+)"')
-        if p_sz and d_sz then
-            container_cache = { podman = p_sz, docker = d_sz }
-            last_container_calc_time = now
-            return container_cache
+    -- Query docker system df and podman system df directly in pure Lua
+    local function parse_bytes_lua(sz_str, unit)
+        local val = tonumber(sz_str) or 0
+        local mult = 1
+        unit = (unit or ""):upper()
+        if unit == "KB" then mult = 1024
+        elseif unit == "MB" then mult = 1024 * 1024
+        elseif unit == "GB" then mult = 1024 * 1024 * 1024
+        elseif unit == "TB" then mult = 1024 * 1024 * 1024 * 1024 end
+        return val * mult
+    end
+
+    local function fmt_bytes_lua(b)
+        if b >= (1024 * 1024 * 1024) then
+            return string.format("%.1fGB", b / (1024 * 1024 * 1024))
+        elseif b >= (1024 * 1024) then
+            return string.format("%.1fMB", b / (1024 * 1024))
+        else
+            return string.format("%.1fKB", b / 1024)
         end
     end
 
-    -- 2. Fallback: run du -sh once every 30 minutes
-    local home = os.getenv("HOME") or "/tmp"
-    local podman_sz = "0B"
-    local p1 = io.popen("du -sh " .. home .. "/.local/share/containers 2>/dev/null")
+    -- 1. Docker
+    local d_sz = "0B"
+    local p1 = io.popen("docker system df 2>/dev/null")
     if p1 then
-        local line = p1:read("*line")
+        local content = p1:read("*all")
         p1:close()
-        if line then podman_sz = line:match("^(%S+)") or "0B" end
+        if content and content ~= "" then
+            local total, img_b, bc_b = 0, 0, 0
+            for line in content:gmatch("[^\r\n]+") do
+                if not line:find("^TYPE") then
+                    local sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)%s+[%d%.]+")
+                    if not sz_val then
+                        sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)")
+                    end
+                    if sz_val and unit then
+                        local b = parse_bytes_lua(sz_val, unit)
+                        total = total + b
+                        if line:find("^Images") then
+                            img_b = img_b + b
+                        elseif line:find("^Build Cache") then
+                            bc_b = bc_b + b
+                        end
+                    end
+                end
+            end
+            d_sz = string.format("%s (I:%s,BC:%s)", fmt_bytes_lua(total), fmt_bytes_lua(img_b), fmt_bytes_lua(bc_b))
+        end
     end
 
-    local docker_sz = "0B"
-    local p2 = io.popen("du -sh " .. home .. "/.local/share/docker 2>/dev/null")
+    -- 2. Podman
+    local p_sz = "0B"
+    local p2 = io.popen("podman system df 2>/dev/null || flatpak-spawn --host podman system df 2>/dev/null")
     if p2 then
-        local line = p2:read("*line")
+        local content = p2:read("*all")
         p2:close()
-        if line then docker_sz = line:match("^(%S+)") or "0B" end
+        if content and content ~= "" then
+            local total = 0
+            for line in content:gmatch("[^\r\n]+") do
+                if not line:find("^TYPE") then
+                    local sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)%s+[%d%.]+")
+                    if not sz_val then
+                        sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)")
+                    end
+                    if sz_val and unit then
+                        total = total + parse_bytes_lua(sz_val, unit)
+                    end
+                end
+            end
+            p_sz = fmt_bytes_lua(total)
+        end
     end
 
-    container_cache = { podman = podman_sz, docker = docker_sz }
+    container_cache = { docker = d_sz, podman = p_sz }
     last_container_calc_time = now
     return container_cache
 end
