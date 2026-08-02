@@ -21,7 +21,7 @@ A high-performance, open-source dual-panel Conky dashboard tailored for Linux (F
 - **Cloud Run Services & SLO Table**:
   - **Status Indicator** *(Refreshed every 1 minute)*: `` (Green Check Circle) for `READY`, `` (Red Cross Circle) for `DOWN`.
   - **Instance Scale** *(Refreshed every 1 minute)*: Active vs Maximum instances (e.g. `1/5`).
-  - **Latency (p99)** *(1-Hour Window)*: Queried over the previous 1-hour window from GCP Monitoring API (`metric.type="run.googleapis.com/request_latencies"`).
+  - **Latency (p99)** *(24-Hour Window)*: p99 latency queried via `ALIGN_PERCENTILE_99`. Formatted in milliseconds (`< 1000ms`, e.g. `19ms`) or seconds with 2 decimals (`>= 1000ms`, e.g. `5.67s`, `32.96s`).
   - **Availability (MTD SLO)**: Month-To-Date availability percentage calculated from HTTP 5xx error ratios ($\frac{\text{Total} - \text{5xx}}{\text{Total}} \times 100\%$).
   - **Req/min** *(1-Hour Window)*: Calculated over the previous 1-hour window ($\frac{\text{Total Requests in 1h}}{60.0}$), giving a smooth, accurate traffic throughput indicator.
 - **Compute Engine (VM)**: Live status, instance type, zone, CPU %, Memory %, and Disk % utilization.

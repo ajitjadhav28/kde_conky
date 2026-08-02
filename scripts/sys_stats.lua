@@ -91,22 +91,43 @@ local function format_bytes(b)
     return string.format("%.1fG", b)
 end
 
-function conky_zram()
-    local f = io.open("/sys/block/zram0/mm_stat", "r")
-    if not f then return "N/A" end
-    local content = f:read("*all") or ""
-    f:close()
+function conky_zram(field)
+    local f_stat = io.open("/sys/block/zram0/mm_stat", "r")
+    if not f_stat then return "N/A" end
+    local content = f_stat:read("*all") or ""
+    f_stat:close()
 
-    local orig_kb, compr_kb = content:match("(%d+)%s+(%d+)")
-    if orig_kb and compr_kb then
-        local orig_b = tonumber(orig_kb) or 0
-        local compr_b = tonumber(compr_kb) or 0
-        local orig_str = format_bytes(orig_b / 1024.0)
-        local compr_str = format_bytes(compr_b / 1024.0)
-        local ratio = (compr_b > 0) and (orig_b / compr_b) or 1.0
-        return string.format("%s / %s (%.1f:1)", orig_str, compr_str, ratio)
+    local orig_bytes_str, compr_bytes_str = content:match("(%d+)%s+(%d+)")
+    if not (orig_bytes_str and compr_bytes_str) then return "N/A" end
+
+    local orig_b = tonumber(orig_bytes_str) or 0
+    local compr_b = tonumber(compr_bytes_str) or 0
+
+    local zram_size_b = 8589934592
+    local f_size = io.open("/sys/block/zram0/disksize", "r")
+    if f_size then
+        local sz = tonumber(f_size:read("*line") or "")
+        if sz and sz > 0 then zram_size_b = sz end
+        f_size:close()
     end
-    return "N/A"
+
+    local ratio = (compr_b > 0) and (orig_b / compr_b) or 1.0
+
+    if field == "orig" then
+        return string.format("%.2fG", orig_b / 1000000000.0)
+    elseif field == "compr" then
+        return (compr_b >= 1073741824) and string.format("%.2fG", compr_b / 1073741824.0) or string.format("%dM", math.floor(compr_b / 1048576.0))
+    elseif field == "zram" then
+        return string.format("%.2fG", zram_size_b / 1073741824.0)
+    elseif field == "ratio" then
+        return string.format("%.1f:1", ratio)
+    end
+
+    local orig_str = string.format("%.2fG", orig_b / 1000000000.0)
+    local compr_str = (compr_b >= 1073741824) and string.format("%.2fG", compr_b / 1073741824.0) or string.format("%dM", math.floor(compr_b / 1048576.0))
+    local zram_str = string.format("%.2fG", zram_size_b / 1073741824.0)
+
+    return string.format("%s:%s/%s (%.1f:1)", orig_str, compr_str, zram_str, ratio)
 end
 
 -- 3. SecureBoot Status
@@ -196,6 +217,72 @@ function conky_thermal(zone_num)
         if val then
             return string.format("%.1f°C", val / 1000.0)
         end
+    end
+    return "N/A"
+end
+-- 4b. Memory Segment Calculation (Application RAM, ZRAM, Cache, Free)
+function conky_mem_seg(field)
+    local meminfo = {}
+    local f = io.open("/proc/meminfo", "r")
+    if f then
+        for line in f:lines() do
+            local k, v = line:match("^([%w_]+):%s*(%d+)")
+            if k and v then
+                meminfo[k] = tonumber(v)
+            end
+        end
+        f:close()
+    end
+
+    local total = meminfo["MemTotal"] or 1
+    local free = meminfo["MemFree"] or 0
+    local avail = meminfo["MemAvailable"] or free
+
+    local zram_compr_kb = 0
+    local zf = io.open("/sys/block/zram0/mm_stat", "r")
+    if zf then
+        local line = zf:read("*line")
+        zf:close()
+        if line then
+            local orig, compr = line:match("(%d+)%s+(%d+)")
+            if compr then
+                zram_compr_kb = (tonumber(compr) or 0) / 1024
+            end
+        end
+    end
+
+    local app_used_kb = (total - avail) - zram_compr_kb
+    if app_used_kb < 0 then app_used_kb = 0 end
+    local cache_kb = (total - free) - (total - avail)
+    if cache_kb < 0 then cache_kb = 0 end
+
+    local app_pct = (app_used_kb / total) * 100.0
+    local zram_pct = (zram_compr_kb / total) * 100.0
+    local cache_pct = (cache_kb / total) * 100.0
+    local free_pct = (free / total) * 100.0
+
+    local function fmt_size(kb)
+        if kb >= 1048576 then
+            return string.format("%.1fG", kb / 1048576)
+        else
+            return string.format("%dM", math.floor(kb / 1024))
+        end
+    end
+
+    if field == "app" then
+        return string.format("%s (%.1f%%)", fmt_size(app_used_kb), app_pct)
+    elseif field == "zram" then
+        return string.format("%s (%.1f%%)", fmt_size(zram_compr_kb), zram_pct)
+    elseif field == "cache" then
+        return string.format("%s (%.1f%%)", fmt_size(cache_kb), cache_pct)
+    elseif field == "free" then
+        return string.format("%s (%.1f%%)", fmt_size(free), free_pct)
+    elseif field == "pct_app" then
+        return app_pct
+    elseif field == "pct_zram" then
+        return zram_pct
+    elseif field == "pct_cache" then
+        return cache_pct
     end
     return "N/A"
 end
@@ -392,7 +479,7 @@ function conky_gcp_stat(key)
                         elseif field == "lat" or field == "latency" then
                             return block:match('"latency"%s*:%s*"([^"]+)"') or "N/A"
                         elseif field == "avail" or field == "availability" then
-                            return block:match('"availability"%s*:%s*"([^"]+)"') or "100.0%"
+                            return block:match('"availability"%s*:%s*"([^"]+)"') or "1.00"
                         elseif field == "req" or field == "req_min" then
                             return block:match('"req_min"%s*:%s*"([^"]+)"') or "0/m"
                         end

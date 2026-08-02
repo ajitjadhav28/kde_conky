@@ -65,18 +65,70 @@ local function draw_arc_gauge(cr, cx, cy, radius, thickness, percent, label, val
     cairo_show_text(cr, value_str)
 end
 
+local function draw_memory_stacked_bar(cr, x, y, w, h)
+    local app_pct   = tonumber(conky_mem_seg("pct_app")) or 0.0
+    local zram_pct  = tonumber(conky_mem_seg("pct_zram")) or 0.0
+    local cache_pct = tonumber(conky_mem_seg("pct_cache")) or 0.0
+
+    -- 1. Draw Background Track (Dark Translucent #1e293b)
+    cairo_new_sub_path(cr)
+    cairo_set_source_rgba(cr, 0.12, 0.16, 0.23, 0.6)
+    cairo_rectangle(cr, x, y, w, h)
+    cairo_fill(cr)
+
+    local cur_x = x
+
+    -- 2. Draw Application RAM Segment (Cyan Accent #38bdf8)
+    local app_w = (math.min(app_pct, 100.0) / 100.0) * w
+    if app_w > 0 then
+        cairo_new_sub_path(cr)
+        cairo_set_source_rgba(cr, 0.22, 0.74, 0.97, 0.95)
+        cairo_rectangle(cr, cur_x, y, app_w, h)
+        cairo_fill(cr)
+        cur_x = cur_x + app_w
+    end
+
+    -- 3. Draw ZRAM Physical Segment (Yellow Accent #fbbf24)
+    local zram_w = (math.min(zram_pct, 100.0 - app_pct) / 100.0) * w
+    if zram_w > 0 then
+        cairo_new_sub_path(cr)
+        cairo_set_source_rgba(cr, 0.98, 0.75, 0.14, 0.95)
+        cairo_rectangle(cr, cur_x, y, zram_w, h)
+        cairo_fill(cr)
+        cur_x = cur_x + zram_w
+    end
+
+    -- 4. Draw Cache & Buffers Segment (Light Slate Gray #94a3b8)
+    local cache_w = (math.min(cache_pct, 100.0 - app_pct - zram_pct) / 100.0) * w
+    if cache_w > 0 then
+        cairo_new_sub_path(cr)
+        cairo_set_source_rgba(cr, 0.58, 0.64, 0.72, 0.75)
+        cairo_rectangle(cr, cur_x, y, cache_w, h)
+        cairo_fill(cr)
+    end
+
+    -- 5. Draw Outer Border Ring Outline
+    cairo_new_sub_path(cr)
+    cairo_set_line_width(cr, 1.0)
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.25)
+    cairo_rectangle(cr, x, y, w, h)
+    cairo_stroke(cr)
+end
+
 function conky_draw_gauges()
     if conky_window == nil then return end
 
     local cs = cairo_xlib_surface_create(conky_window.display, conky_window.drawable, conky_window.visual, conky_window.width, conky_window.height)
     local cr = cairo_create(cs)
 
+    -- Render 3-color stacked memory utilization bar (x=14, y=283, w=322, h=6)
+    draw_memory_stacked_bar(cr, 14, 330, 350, 6)
+
     -- Read PSI 60s metrics from kernel sysfs
     local cpu_psi = get_psi_val("/proc/pressure/cpu")
     local mem_psi = get_psi_val("/proc/pressure/memory")
     local io_psi  = get_psi_val("/proc/pressure/io")
 
-    -- Shifted y_pos 5px up to 685px
     local y_pos = 685
     local gauge_r = 25
     local gauge_thick = 6.5

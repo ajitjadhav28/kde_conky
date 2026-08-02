@@ -234,6 +234,7 @@ def fetch_infra(data, live_instances):
         )
 
     if cr_out:
+        existing_map = {s["name"]: s for s in data.get("cloud_run", []) if isinstance(s, dict) and "name" in s}
         services = []
         for line in cr_out.splitlines():
             parts = line.split(",")
@@ -243,14 +244,15 @@ def fetch_infra(data, live_instances):
                 min_s = parts[2] if len(parts) > 2 and parts[2] else "0"
                 max_s = parts[3] if len(parts) > 3 and parts[3] else "5"
                 actual_inst = live_instances.get(s_name, 0)
+                old_s = existing_map.get(s_name, {})
                 services.append({
                     "name": s_name,
                     "status": s_status,
                     "active_instances": actual_inst,
                     "scale": f"{actual_inst}/{max_s}",
-                    "latency": "N/A",
-                    "availability": "100.0%",
-                    "req_min": "0/m"
+                    "latency": old_s.get("latency", "N/A"),
+                    "availability": old_s.get("availability", "100.0%"),
+                    "req_min": old_s.get("req_min", "0/m")
                 })
         data["cloud_run"] = services
         success = True
@@ -421,7 +423,10 @@ def fetch_cloud_run_slo_and_metrics(data, token=None):
                     if svc and pts:
                         val = pts[0].get('value', {}).get('doubleValue', 0)
                         if val > 0:
-                            svc_lat[svc] = f"{int(val)}ms"
+                            if val >= 1000:
+                                svc_lat[svc] = f"{val / 1000.0:.2f}s"
+                            else:
+                                svc_lat[svc] = f"{int(val)}ms"
     except Exception:
         pass
 
@@ -450,9 +455,17 @@ def fetch_cloud_run_slo_and_metrics(data, token=None):
     for svc, total in svc_total.items():
         errs = svc_err.get(svc, 0)
         if total > 0:
-            svc_avail[svc] = f"{(((total - errs) / total) * 100.0):.1f}%"
+            pct = ((total - errs) / total) * 100.0
+            if pct >= 100.0:
+                svc_avail[svc] = "1.00"
+            elif pct <= 0.0:
+                svc_avail[svc] = "0"
+            else:
+                ratio = pct / 100.0
+                s = f"{ratio:.3f}"
+                svc_avail[svc] = ".999" if s == "1.000" else (s[1:] if s.startswith("0.") else s)
         else:
-            svc_avail[svc] = "100.0%"
+            svc_avail[svc] = "1.00"
 
     for svc_dict in data.get("cloud_run", []):
         name = svc_dict.get("name")
@@ -471,7 +484,7 @@ def fetch_cloud_run_slo_and_metrics(data, token=None):
             if name in svc_avail:
                 svc_dict["availability"] = svc_avail[name]
             else:
-                svc_dict.setdefault("availability", "100.0%")
+                svc_dict.setdefault("availability", "1.00")
 
 
 if __name__ == "__main__":
