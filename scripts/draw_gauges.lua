@@ -49,7 +49,7 @@ local function draw_arc_gauge(cr, cx, cy, radius, thickness, percent, label, val
     cairo_stroke(cr)
 
     -- 3. Draw Centered Label Text
-    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD)
+    cairo_select_font_face(cr, "FiraCode Nerd Font Mono", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD)
     cairo_set_font_size(cr, 10)
     cairo_set_source_rgba(cr, 0.22, 0.74, 0.97, 1.0) -- Cyan
     local ext = cairo_text_extents_t:create()
@@ -143,13 +143,13 @@ local function get_dynamic_layout_offsets()
         end
     end
 
-    -- Reference baseline (16 lines before MEMORY -> y=258, 33 lines before PSI -> y=660)
+    -- Reference baseline for FiraCode Nerd Font Mono:size=9.5 (16 lines before MEMORY -> y=256, 30 lines before PSI -> y=660)
     local base_mem_lines = 16
-    local base_psi_lines = 33
-    local line_h = 19.5
+    local base_psi_lines = 30
+    local line_h = 17.5
 
-    local y_mem = 330 + (line_count_before_mem - base_mem_lines) * line_h
-    local y_psi = 700 + (line_count_before_psi - base_psi_lines) * line_h
+    local y_mem = 280 + (line_count_before_mem - base_mem_lines) * line_h
+    local y_psi = 550 + (line_count_before_psi - base_psi_lines) * line_h
 
     return y_mem, y_psi
 end
