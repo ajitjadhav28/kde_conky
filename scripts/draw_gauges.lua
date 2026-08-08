@@ -13,7 +13,7 @@ local function get_psi_val(filepath)
     if not f then return 0.0 end
     local content = f:read("*all")
     f:close()
-    
+
     local val = content:match("avg60=([%d%.]+)")
     return tonumber(val) or 0.0
 end
@@ -21,7 +21,7 @@ end
 local function draw_arc_gauge(cr, cx, cy, radius, thickness, percent, label, value_str)
     local sa = 135 * (math.pi / 180)
     local ea = 405 * (math.pi / 180)
-    
+
     -- Visual baseline minimum arc (at least 2.5% so gauge is visible even at 0.0%)
     local vis_percent = math.max(percent, 2.5)
     local cur_a = sa + (math.min(vis_percent, 100.0) / 100.0) * (ea - sa)
@@ -115,23 +115,64 @@ local function draw_memory_stacked_bar(cr, x, y, w, h)
     cairo_stroke(cr)
 end
 
+local function get_dynamic_layout_offsets()
+    local home = os.getenv("HOME") or "/tmp"
+    local f = io.open(home .. "/.config/conky/conky.conf", "r")
+    if not f then return 258, 660 end
+    local content = f:read("*all")
+    f:close()
+
+    local line_count_before_mem = 16
+    local line_count_before_psi = 33
+    local in_text = false
+    local count = 0
+
+    for line in (content .. "\n"):gmatch("(.-)\r?\n") do
+        local l_str = line:match("^%s*(.-)%s*$")
+        if l_str:find("conky.text%s*=%s*%[%[") then
+            in_text = true
+            count = 0
+        elseif in_text then
+            if l_str == "]]" then break end
+            count = count + 1
+            if l_str:find("MEMORY") and (l_str:find("16GB") or l_str:find("BREAKDOWN")) then
+                line_count_before_mem = count
+            elseif l_str:find("SYSTEM PRESSURES") then
+                line_count_before_psi = count
+            end
+        end
+    end
+
+    -- Reference baseline (16 lines before MEMORY -> y=258, 33 lines before PSI -> y=660)
+    local base_mem_lines = 16
+    local base_psi_lines = 33
+    local line_h = 19.5
+
+    local y_mem = 330 + (line_count_before_mem - base_mem_lines) * line_h
+    local y_psi = 700 + (line_count_before_psi - base_psi_lines) * line_h
+
+    return y_mem, y_psi
+end
+
 function conky_draw_gauges()
     if conky_window == nil then return end
 
     local cs = cairo_xlib_surface_create(conky_window.display, conky_window.drawable, conky_window.visual, conky_window.width, conky_window.height)
     local cr = cairo_create(cs)
 
-    -- Render 3-color stacked memory utilization bar (x=14, y=283, w=322, h=6)
-    draw_memory_stacked_bar(cr, 14, 330, 350, 6)
+    local y_mem, y_psi = get_dynamic_layout_offsets()
+
+    -- Render 3-color stacked memory utilization bar
+    draw_memory_stacked_bar(cr, 14, y_mem, 350, 7)
 
     -- Read PSI 60s metrics from kernel sysfs
     local cpu_psi = get_psi_val("/proc/pressure/cpu")
     local mem_psi = get_psi_val("/proc/pressure/memory")
     local io_psi  = get_psi_val("/proc/pressure/io")
 
-    local y_pos = 685
-    local gauge_r = 25
-    local gauge_thick = 6.5
+    local y_pos = y_psi
+    local gauge_r = 22
+    local gauge_thick = 5.5
 
     -- Render 3 isolated circular dial gauges perfectly centered in 350px panel (x=58, 175, 292)
     draw_arc_gauge(cr, 58,  y_pos, gauge_r, gauge_thick, cpu_psi, "CPU", string.format("%.1f%%", cpu_psi))

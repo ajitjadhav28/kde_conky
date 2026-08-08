@@ -479,7 +479,9 @@ function conky_gcp_stat(key)
                         elseif field == "lat" or field == "latency" then
                             return block:match('"latency"%s*:%s*"([^"]+)"') or "N/A"
                         elseif field == "avail" or field == "availability" then
-                            return block:match('"availability"%s*:%s*"([^"]+)"') or "1.00"
+                            local av = block:match('"availability"%s*:%s*"([^"]+)"') or "1.00"
+                            if av == "100.0%" then av = "1.00" end
+                            return av
                         elseif field == "req" or field == "req_min" then
                             return block:match('"req_min"%s*:%s*"([^"]+)"') or "0/m"
                         end
@@ -595,57 +597,49 @@ local function fetch_container_stats_lua()
         end
     end
 
-    -- 1. Docker
-    local d_sz = "0B"
-    local p1 = io.popen("docker system df 2>/dev/null")
-    if p1 then
-        local content = p1:read("*all")
-        p1:close()
-        if content and content ~= "" then
-            local total, img_b, bc_b = 0, 0, 0
-            for line in content:gmatch("[^\r\n]+") do
-                if not line:find("^TYPE") then
-                    local sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)%s+[%d%.]+")
-                    if not sz_val then
-                        sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)")
-                    end
-                    if sz_val and unit then
-                        local b = parse_bytes_lua(sz_val, unit)
-                        total = total + b
-                        if line:find("^Images") then
-                            img_b = img_b + b
-                        elseif line:find("^Build Cache") then
-                            bc_b = bc_b + b
-                        end
+    local function parse_engine_df(cmd)
+        local p = io.popen(cmd)
+        if not p then return "0B - I: 0B, BC: 0B, VL: 0B" end
+        local content = p:read("*all")
+        p:close()
+
+        if not content or content == "" then
+            return "0B - I: 0B, BC: 0B, VL: 0B"
+        end
+
+        local img_b, bc_b, vol_b, cnt_b = 0, 0, 0, 0
+        for line in content:gmatch("[^\r\n]+") do
+            if not line:find("^TYPE") then
+                local sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)%s+[%d%.]+")
+                if not sz_val then
+                    sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)")
+                end
+                if sz_val and unit then
+                    local b = parse_bytes_lua(sz_val, unit)
+                    if line:find("^Images") then
+                        img_b = img_b + b
+                    elseif line:find("^Build Cache") then
+                        bc_b = bc_b + b
+                    elseif line:find("^Local Volumes") or line:find("^Volumes") then
+                        vol_b = vol_b + b
+                    elseif line:find("^Containers") then
+                        cnt_b = cnt_b + b
                     end
                 end
             end
-            d_sz = string.format("%s (I:%s,BC:%s)", fmt_bytes_lua(total), fmt_bytes_lua(img_b), fmt_bytes_lua(bc_b))
         end
+
+        local total = img_b + bc_b + vol_b + cnt_b
+        return string.format("%s - I: %s, BC: %s, VL: %s",
+            fmt_bytes_lua(total),
+            fmt_bytes_lua(img_b),
+            fmt_bytes_lua(bc_b),
+            fmt_bytes_lua(vol_b)
+        )
     end
 
-    -- 2. Podman
-    local p_sz = "0B"
-    local p2 = io.popen("podman system df 2>/dev/null || flatpak-spawn --host podman system df 2>/dev/null")
-    if p2 then
-        local content = p2:read("*all")
-        p2:close()
-        if content and content ~= "" then
-            local total = 0
-            for line in content:gmatch("[^\r\n]+") do
-                if not line:find("^TYPE") then
-                    local sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)%s+[%d%.]+")
-                    if not sz_val then
-                        sz_val, unit = line:match("%s+([%d%.]+)%s*([KMGT]?B)")
-                    end
-                    if sz_val and unit then
-                        total = total + parse_bytes_lua(sz_val, unit)
-                    end
-                end
-            end
-            p_sz = fmt_bytes_lua(total)
-        end
-    end
+    local d_sz = parse_engine_df("docker system df 2>/dev/null")
+    local p_sz = parse_engine_df("podman system df 2>/dev/null || flatpak-spawn --host podman system df 2>/dev/null")
 
     container_cache = { docker = d_sz, podman = p_sz }
     last_container_calc_time = now

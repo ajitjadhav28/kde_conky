@@ -110,7 +110,7 @@ def get_auth_token():
 def query_monitoring_api(token, metric_filter):
     """Query Cloud Monitoring API. Returns latest value or None on failure."""
     now = datetime.datetime.now(datetime.timezone.utc)
-    start = (now - datetime.timedelta(minutes=10)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    start = (now - datetime.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
     end = now.strftime('%Y-%m-%dT%H:%M:%SZ')
     encoded_filter = urllib.parse.quote(metric_filter, safe='')
     url = (
@@ -251,9 +251,12 @@ def fetch_infra(data, live_instances):
                     "active_instances": actual_inst,
                     "scale": f"{actual_inst}/{max_s}",
                     "latency": old_s.get("latency", "N/A"),
-                    "availability": old_s.get("availability", "100.0%"),
+                    "availability": "1.00" if old_s.get("availability") in ("100.0%", None) else old_s.get("availability", "1.00"),
                     "req_min": old_s.get("req_min", "0/m")
                 })
+        if CLOUD_RUN_SERVICES:
+            order_map = {name: i for i, name in enumerate(CLOUD_RUN_SERVICES)}
+            services.sort(key=lambda s: order_map.get(s["name"], 999))
         data["cloud_run"] = services
         success = True
     # else: keep existing data["cloud_run"] from cache
@@ -386,11 +389,11 @@ def fetch_cloud_run_slo_and_metrics(data, token=None):
     now = datetime.datetime.now(datetime.timezone.utc)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).strftime('%Y-%m-%dT%H:%M:%SZ')
     now_str = now.strftime('%Y-%m-%dT%H:%M:%SZ')
-    one_day_ago = (now - datetime.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    one_hour_ago = (now - datetime.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
-    # 1. Req/min over 24h window (Total requests in 24h / 1440.0)
+    # 1. Req/min over past 1 hour window (Total requests in 1h / 60.0)
     encoded_filter_req = urllib.parse.quote('metric.type="run.googleapis.com/request_count"', safe='')
-    url_req = f"https://monitoring.googleapis.com/v3/projects/{GCP_PROJECT_ID}/timeSeries?filter={encoded_filter_req}&interval.startTime={one_day_ago}&interval.endTime={now_str}&aggregation.alignmentPeriod=86400s&aggregation.perSeriesAligner=ALIGN_SUM"
+    url_req = f"https://monitoring.googleapis.com/v3/projects/{GCP_PROJECT_ID}/timeSeries?filter={encoded_filter_req}&interval.startTime={one_hour_ago}&interval.endTime={now_str}&aggregation.alignmentPeriod=3600s&aggregation.perSeriesAligner=ALIGN_SUM"
     req_http = urllib.request.Request(url_req, headers={'Authorization': f'Bearer {token}'})
     svc_req = {}
     try:
@@ -404,13 +407,24 @@ def fetch_cloud_run_slo_and_metrics(data, token=None):
                         v = int(pts[0].get('value', {}).get('int64Value', 0))
                         svc_req[svc] = svc_req.get(svc, 0) + v
                 for k in svc_req:
-                    svc_req[k] = round(svc_req[k] / 1440.0, 1)
+                    svc_req[k] = round(svc_req[k] / 60.0, 1)
     except Exception:
         pass
 
-    # 2. Latency (p99 ALIGN_PERCENTILE_99 over 24h window for ALL services)
-    encoded_filter_lat = urllib.parse.quote('metric.type="run.googleapis.com/request_latencies"', safe='')
-    url_lat = f"https://monitoring.googleapis.com/v3/projects/{GCP_PROJECT_ID}/timeSeries?filter={encoded_filter_lat}&interval.startTime={one_day_ago}&interval.endTime={now_str}&aggregation.alignmentPeriod=86400s&aggregation.perSeriesAligner=ALIGN_PERCENTILE_99"
+    # 2. Latency (p95 ALIGN_PERCENTILE_95 over 15-min window filtered for 2xx HTTP success responses)
+    fifteen_m_ago = now - datetime.timedelta(minutes=15)
+    start_str_15 = fifteen_m_ago.strftime("%Y-%m-%dT%H:%M:%SZ")
+    filter_lat_str = 'metric.type="run.googleapis.com/request_latencies" AND metric.labels.response_code_class="2xx"'
+    encoded_filter_lat = urllib.parse.quote(filter_lat_str, safe='')
+    url_lat = (
+        f"https://monitoring.googleapis.com/v3/projects/{GCP_PROJECT_ID}/timeSeries"
+        f"?filter={encoded_filter_lat}"
+        f"&interval.startTime={start_str_15}&interval.endTime={now_str}"
+        f"&aggregation.alignmentPeriod=900s"
+        f"&aggregation.perSeriesAligner=ALIGN_PERCENTILE_95"
+        f"&aggregation.crossSeriesReducer=REDUCE_MEAN"
+        f"&aggregation.groupByFields=resource.labels.service_name"
+    )
     req_lat_http = urllib.request.Request(url_lat, headers={'Authorization': f'Bearer {token}'})
     svc_lat = {}
     try:
@@ -483,8 +497,8 @@ def fetch_cloud_run_slo_and_metrics(data, token=None):
 
             if name in svc_avail:
                 svc_dict["availability"] = svc_avail[name]
-            else:
-                svc_dict.setdefault("availability", "1.00")
+            elif svc_dict.get("availability") in (None, "100.0%"):
+                svc_dict["availability"] = "1.00"
 
 
 if __name__ == "__main__":
